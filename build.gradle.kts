@@ -11,10 +11,22 @@ kotlin {
     jvmToolchain(21)
 }
 
+// This standalone contract verifier is not a framework-discovered unit test.
+// Keep it in its own source set and run it as a mandatory part of check.
+val contractProof by sourceSets.creating {
+    val mainOutput = sourceSets.main.get().output
+    compileClasspath += mainOutput
+    runtimeClasspath += mainOutput
+}
+configurations[contractProof.implementationConfigurationName]
+    .extendsFrom(configurations.implementation.get())
+configurations[contractProof.runtimeOnlyConfigurationName]
+    .extendsFrom(configurations.runtimeOnly.get())
+
 // Source-only verification. Do not run installers on the host during rendering.
 val proveRenderer by tasks.registering(JavaExec::class) {
-    dependsOn(tasks.named("testClasses"))
-    classpath = sourceSets.test.get().runtimeClasspath
+    dependsOn(tasks.named(contractProof.classesTaskName))
+    classpath = contractProof.runtimeClasspath
     mainClass.set("io.github.pyrlyn.installer.ContractProof")
     args(projectDir.absolutePath, layout.buildDirectory.dir("generated-fixtures").get().asFile.absolutePath)
 }
