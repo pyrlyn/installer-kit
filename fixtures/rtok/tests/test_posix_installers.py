@@ -269,19 +269,43 @@ shutil.copyfile(asset, args[args.index('--output') + 1])
         command = next(line for line in docs.splitlines()
                        if line.startswith("if bash -o pipefail -c 'curl"))
         binary = shutil.which('fish')
-        env = dict(self.env, SHELL=binary, RTOK_BOOTSTRAP_FAIL='1')
-        failed = subprocess.run([binary, '-c', f'{command}\nstring join : $PATH'],
+        # Reproduce distro Fish startup customization in a temporary HOME.
+        # This path is present before the documented command runs.
+        startup_bin = self.root / 'fish startup bin'
+        startup_bin.mkdir()
+        config = self.home / '.config/fish/config.fish'
+        config.parent.mkdir(parents=True)
+        config.write_text('set -gx PATH $PATH "$FIXTURE_STARTUP_BIN"\n')
+        env = dict(self.env, SHELL=binary, RTOK_BOOTSTRAP_FAIL='1',
+                   FIXTURE_STARTUP_BIN=str(startup_bin))
+        # Fish may add system or user startup entries before evaluating -c.
+        # Measure the caller PATH in that same process, before the installer.
+        prefix = "fixture-initial-path:"
+        capture_path = f"printf '%s%s\\n' '{prefix}' (string join : $PATH)"
+
+        def initial_path(lines):
+            reported = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+            self.assertEqual(len(reported), 1)
+            path = reported[0]
+            self.assertEqual(path.split(os.pathsep).count(str(startup_bin)), 1)
+            self.assertNotIn(str(self.bin.parent), path.split(os.pathsep))
+            return path
+
+        failed = subprocess.run([binary, '-c', f'{capture_path}\n{command}\nstring join : $PATH'],
                                 env=env, cwd=self.root, capture_output=True, timeout=15)
-        self.assertEqual(failed.stdout.decode().splitlines()[-1], self.env['PATH'])
+        self.assertEqual(failed.returncode, 0, failed.stderr.decode())
+        out = failed.stdout.decode().splitlines()
+        self.assertEqual(out[-1], initial_path(out))
+        self.assert_no_install()
         env.pop('RTOK_BOOTSTRAP_FAIL')
-        code = f'{command}\ncommand -s rtok\n{command}\nstring join : $PATH'
+        code = f'{capture_path}\n{command}\ncommand -s rtok\n{command}\nstring join : $PATH'
         result = subprocess.run([binary, '-c', code], env=env, cwd=self.root,
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         out = result.stdout.decode().splitlines()
         self.assertIn(str(self.bin), out)
         self.assertEqual(out[-1].split(os.pathsep).count(str(self.bin.parent)), 1)
-        self.assertEqual(out[-1], self.env['PATH'] + os.pathsep + str(self.bin.parent))
+        self.assertEqual(out[-1], initial_path(out) + os.pathsep + str(self.bin.parent))
 
     def test_bad_digest_does_not_change_home(self):
         self.package(bad_hash=True)
