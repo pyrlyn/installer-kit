@@ -3,6 +3,7 @@ import hashlib
 import io
 import os
 import pathlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -242,12 +243,23 @@ shutil.copyfile(asset, args[args.index('--output') + 1])
                                         env=env, cwd=self.root, capture_output=True, timeout=15)
                 self.assertEqual(failed.stdout.decode().splitlines()[-1], self.env['PATH'])
                 env.pop('RTOK_BOOTSTRAP_FAIL')
-                code = f'{command}\ncommand -v rtok\n{command}\nprintf "%s\n" "$PATH"'
+                # ksh can shell-quote the path reported by command -v.
+                # Capture this exact successful lookup separately from installer output.
+                prefix = 'fixture-resolved:'
+                code = (f'{command}\nresolved=$(command -v rtok) || exit 1\n'
+                        f'printf "%s%s\\n" "{prefix}" "$resolved"\n'
+                        f'{command}\nprintf "%s\n" "$PATH"')
                 result = subprocess.run([binary, '-c', code], env=env, cwd=self.root,
                                         capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 out = result.stdout.decode().splitlines()
-                self.assertIn(str(self.bin), out)
+                resolved = [line.removeprefix(prefix) for line in out if line.startswith(prefix)]
+                expected = {str(self.bin)}
+                if shell == 'ksh':
+                    # Compare with the exact known shell-quoted representation, never eval it.
+                    expected.add(shlex.quote(str(self.bin)))
+                self.assertEqual(len(resolved), 1)
+                self.assertIn(resolved[0], expected)
                 self.assertIn(f'RTOK already resolves on PATH: {self.bin}', out)
                 self.assertEqual(out[-1].split(os.pathsep).count(str(self.bin.parent)), 1)
                 self.assertEqual(out[-1], self.env['PATH'] + os.pathsep + str(self.bin.parent))
