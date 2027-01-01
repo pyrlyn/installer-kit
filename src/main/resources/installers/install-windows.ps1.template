@@ -1,0 +1,440 @@
+# @@DISPLAY@@ native Windows x64 installer (PowerShell 5.1+).
+[CmdletBinding()]
+param([switch]$AddToPath, [switch]$Uninstall, [switch]$Yes)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Get-@@PS_STEM@@Target {
+    if ($env:OS -ne 'Windows_NT') { throw 'This installer is for Windows.' }
+    $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    if ($architecture -ne [System.Runtime.InteropServices.Architecture]::X64) {
+        throw "@@DISPLAY@@ has no supported Windows installer target for $architecture (expected x64)."
+    }
+    return '@@WINDOWS_X64@@'
+}
+
+function Get-@@PS_STEM@@Asset {
+    param([string]$Target)
+    $response = Invoke-RestMethod -Method Get -Uri 'https://api.github.com/repos/@@OWNER@@/@@REPO@@/releases/latest' -Headers @{
+        Accept = 'application/vnd.github+json'
+        'X-GitHub-Api-Version' = '2022-11-28'
+        'User-Agent' = '@@OWNER@@-@@SLUG@@-windows-installer'
+    } -TimeoutSec 30
+    $tag = [string]$response.tag_name
+    if ($response.draft -ne $false -or $response.prerelease -ne $false -or $tag -cnotmatch '\Av(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z') {
+        throw 'GitHub did not return a supported stable @@DISPLAY@@ release.'
+    }
+    $name = "@@SLUG@@-$tag-$Target.tar.gz"
+    $assets = @($response.assets | Where-Object { $_.name -ceq $name })
+    if ($assets.Count -eq 0) {
+        throw "The latest stable @@DISPLAY@@ release ($tag) does not ship the native Windows x64 archive ($name). Nothing was installed."
+    }
+    if ($assets.Count -ne 1) { throw "Release $tag has ambiguous Windows assets." }
+    $asset = $assets[0]
+    $url = "https://github.com/@@OWNER@@/@@REPO@@/releases/download/$tag/$name"
+    if ($asset.browser_download_url -cne $url -or $asset.state -cne 'uploaded') {
+        throw "Unexpected GitHub asset URL or state for $name."
+    }
+    $digest = $asset.PSObject.Properties['digest']
+    if ($null -eq $digest -or [string]$digest.Value -cnotmatch '\Asha256:([a-fA-F0-9]{64})\z') {
+        throw "GitHub did not provide a SHA-256 digest for $name. Refusing to install."
+    }
+    if ($asset.size -le 0 -or $asset.size -gt 100MB) { throw "Unexpected archive size for $name." }
+    return @{ Tag = $tag; Url = $url; Hash = [string]$digest.Value.Substring(7); Size = [long]$asset.size; Entry = "@@SLUG@@-$tag-$Target/@@SLUG@@.exe" }
+}
+
+function Read-@@PS_STEM@@Executable {
+    param([string]$Tar, [string]$Archive, [string]$Entry, [string]$Output)
+    # Stream exactly one named member into our own regular file. Do not extract archive paths or links.
+    $entries = @(& $Tar '-tf' $Archive)
+    if ($LASTEXITCODE -ne 0 -or @($entries | Where-Object { $_ -ceq $Entry }).Count -ne 1) {
+        throw "The archive does not contain exactly one $Entry."
+    }
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo.FileName = $Tar
+    # Windows filenames cannot contain a quotation mark; Entry was constructed from a validated tag.
+    $process.StartInfo.Arguments = '-xOf "' + $Archive + '" "' + $Entry + '"'
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.CreateNoWindow = $true
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.RedirectStandardError = $true
+    $started = $false
+    try {
+        $started = $process.Start()
+        if (-not $started) { throw 'Could not start Windows tar.exe.' }
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $out = [System.IO.File]::Open($Output, [System.IO.FileMode]::CreateNew)
+        try {
+            $buffer = New-Object byte[] 65536
+            $source = $process.StandardOutput.BaseStream
+            $written = 0L
+            while (($count = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $written += $count
+                if ($written -gt 200MB) { throw 'The executable exceeds the expected maximum size.' }
+                $out.Write($buffer, 0, $count)
+            }
+        } finally {
+            $out.Dispose()
+        }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "Cannot read @@SLUG@@.exe from archive: $($stderr.GetAwaiter().GetResult())" }
+    } finally {
+        if ($started -and -not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
+function Assert-@@PS_STEM@@WindowsExecutable {
+    param([string]$File)
+    $reader = New-Object System.IO.BinaryReader([System.IO.File]::OpenRead($File))
+    try {
+        if ($reader.BaseStream.Length -lt 70 -or $reader.ReadUInt16() -ne 0x5a4d) {
+            throw 'The release did not contain a Windows executable.'
+        }
+        $reader.BaseStream.Position = 0x3c
+        $offset = [long]$reader.ReadUInt32()
+        if ($offset -lt 64 -or $offset -gt ($reader.BaseStream.Length - 6)) {
+            throw 'Invalid Windows executable header offset.'
+        }
+        $reader.BaseStream.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw 'The release executable is not Windows x64.'
+        }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+function Get-@@PS_STEM@@BinDirectory {
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if ([string]::IsNullOrWhiteSpace($localAppData)) { throw 'Windows Local AppData directory is unavailable.' }
+    return Join-Path $localAppData 'Programs\@@WINDOWS_DIR@@\bin'
+}
+
+function Get-@@PS_STEM@@WindowsTar {
+    # Do not run a tar executable found in PATH or copied into the release archive.
+    $systemDirectory = [Environment]::SystemDirectory
+    if (-not [Environment]::Is64BitProcess) {
+        $systemDirectory = Join-Path $env:windir 'Sysnative'
+    }
+    $tar = Join-Path $systemDirectory 'tar.exe'
+    if (-not [System.IO.File]::Exists($tar)) { throw 'Windows tar.exe is required (included with Windows 10 1803 or later).' }
+    return $tar
+}
+
+function Get-@@PS_STEM@@UserPathUpdate {
+    param([string]$Raw, [string]$Directory)
+    # $Raw is the stored text: %VAR% entries are kept as written. $null when an entry already names $Directory.
+    $target = $Directory.Trim().Trim('"').TrimEnd('\', '/')
+    $parts = @($Raw -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $same = @($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/') -ieq $target })
+    if ($same.Count -gt 0) { return $null }
+    return (($parts + $target) -join ';')
+}
+
+function Get-@@PS_STEM@@UserPathRemoval {
+    param([string]$Raw, [string]$Directory)
+    $target = $Directory.Trim().Trim('"').TrimEnd('\', '/')
+    $parts = @($Raw -split ';')
+    $kept = @($parts | Where-Object {
+        [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/') -ine $target
+    })
+    if ($kept.Count -eq $parts.Count) { return $null }
+    return ($kept -join ';')
+}
+
+function Update-@@PS_STEM@@UserPath {
+    param([string]$Directory, [switch]$Remove)
+    # Read and write the raw registry value. [Environment]::GetEnvironmentVariable returns the user PATH with every
+    # %VAR% expanded (the default %USERPROFILE%\AppData\Local\Microsoft\WindowsApps among them), and writing that
+    # back would store the expanded text for good.
+    $key = if ($Remove) {
+        [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    } else {
+        [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    }
+    if ($null -eq $key) { return $false }
+    try {
+        $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $updated = if ($Remove) { Get-@@PS_STEM@@UserPathRemoval $raw $Directory } else { Get-@@PS_STEM@@UserPathUpdate $raw $Directory }
+        if ($null -eq $updated) { return $false }
+        $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($key.GetValueNames() -contains 'Path' -and $key.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::String) {
+            $kind = [Microsoft.Win32.RegistryValueKind]::String
+        }
+        $key.SetValue('Path', $updated, $kind)
+    } finally {
+        $key.Dispose()
+    }
+    # A direct registry write is not announced: tell Explorer, as SetEnvironmentVariable would, so new terminals see it.
+    try {
+        if (-not ('@@PS_STEM@@Installer.NativeMethods' -as [type])) {
+            Add-Type -Namespace @@PS_STEM@@Installer -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG.
+        $null = ('@@PS_STEM@@Installer.NativeMethods' -as [type])::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+    } catch {
+        Write-Warning "The user PATH was updated, but running programs were not notified; sign out and in if a new terminal does not find @@SLUG@@."
+    }
+    return $true
+}
+
+function Add-@@PS_STEM@@UserPath {
+    param([string]$Directory)
+    Update-@@PS_STEM@@UserPath $Directory
+}
+
+function Remove-@@PS_STEM@@UserPath {
+    param([string]$Directory)
+    Update-@@PS_STEM@@UserPath $Directory -Remove
+}
+
+function Update-@@PS_STEM@@ProcessPath {
+    param([string]$Directory, [switch]$Remove)
+    # The registry is for future terminals; the process PATH makes @@SLUG@@ immediately discoverable.
+    $updated = if ($Remove) { Get-@@PS_STEM@@UserPathRemoval $env:Path $Directory } else { Get-@@PS_STEM@@UserPathUpdate $env:Path $Directory }
+    if ($null -ne $updated) { $env:Path = $updated }
+}
+
+function Add-@@PS_STEM@@ProcessPath {
+    param([string]$Directory)
+    Update-@@PS_STEM@@ProcessPath $Directory
+}
+
+function Remove-@@PS_STEM@@ProcessPath {
+    param([string]$Directory)
+    Update-@@PS_STEM@@ProcessPath $Directory -Remove
+}
+
+function Assert-@@PS_STEM@@InstallDirectory {
+    param([string]$Bin)
+    # Never traverse a reparse point in the dedicated install subtree. The known LocalAppData
+    # root remains managed by Windows; only the Programs/@@WINDOWS_DIR@@/bin subtree is inspected.
+    foreach ($directory in @((Split-Path (Split-Path $bin -Parent) -Parent), (Split-Path $bin -Parent), $bin)) {
+        if (Test-Path -LiteralPath $directory) {
+            $item = Get-Item -LiteralPath $directory -Force
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Refusing to uninstall from an unexpected or redirected directory: $directory"
+            }
+        }
+    }
+}
+
+function Get-@@PS_STEM@@Installed {
+    param([string]$Bin)
+    Assert-@@PS_STEM@@InstallDirectory $Bin
+    $destination = Join-Path $Bin '@@SLUG@@.exe'
+    $marker = Join-Path $Bin '.script-install-v1'
+    $present = @()
+    foreach ($file in @($destination, $marker)) {
+        if (Test-Path -LiteralPath $file) {
+            $item = Get-Item -LiteralPath $file -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Refusing an unexpected @@DISPLAY@@ executable or ownership path: $file"
+            }
+            $present += $file
+        }
+    }
+    if ($present.Count -eq 0) { return $null }
+    if ($present.Count -ne 2) { throw 'Unrecognized or incomplete @@DISPLAY@@ installation; no files changed.' }
+    $record = [IO.File]::ReadAllText($marker)
+    if ($record -cnotmatch '\A(v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})) ([0-9a-fA-F]{64}) ([01])\r?\n?\z') {
+        throw 'Invalid installer ownership marker.'
+    }
+    $tag = $Matches[1]
+    $hash = $Matches[2]
+    $pathOwned = $Matches[3] -ceq '1'
+    if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ine $hash) {
+        throw 'Installed executable no longer matches the ownership marker; no files changed.'
+    }
+    return @{ Tag = $tag; Hash = $hash; PathOwned = $pathOwned; Record = $record }
+}
+
+function Set-@@PS_STEM@@PathOwnership {
+    param([string]$Bin)
+    $installed = Get-@@PS_STEM@@Installed $Bin
+    if ($null -eq $installed) { throw 'Cannot record PATH ownership without a valid installation.' }
+    if ($installed.PathOwned) { return }
+    $marker = Join-Path $Bin '.script-install-v1'
+    $stage = Join-Path $Bin ('@@SLUG@@-' + [Guid]::NewGuid().ToString('N') + '.marker.tmp')
+    try {
+        [IO.File]::WriteAllText($stage, "$($installed.Tag) $($installed.Hash) 1`n", (New-Object System.Text.UTF8Encoding($false)))
+        [IO.File]::Replace($stage, $marker, [NullString]::Value)
+    } finally {
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+    }
+}
+
+function Confirm-@@PS_STEM@@Update {
+    param([string]$Old, [string]$New)
+    if ([Console]::IsInputRedirected) { throw 'Update requires confirmation; run the downloaded installer with -Yes for a deliberate noninteractive update.' }
+    try { $answer = Read-Host "Update @@DISPLAY@@ $Old to $New? [y/N]" }
+    catch { throw 'Update requires confirmation; run the downloaded installer with -Yes for a deliberate noninteractive update.' }
+    return $answer -in @('y', 'yes')
+}
+
+function Uninstall-@@PS_STEM@@ {
+    $null = Get-@@PS_STEM@@Target
+    $bin = Get-@@PS_STEM@@BinDirectory
+    $installed = Get-@@PS_STEM@@Installed $bin
+    if ($null -eq $installed) { Write-Host 'program not found'; return }
+    $destination = Join-Path $bin '@@SLUG@@.exe'
+    $marker = Join-Path $bin '.script-install-v1'
+    [IO.File]::Delete($destination)
+    [IO.File]::Delete($marker)
+    Write-Host "Removed @@DISPLAY@@: $destination"
+    # Nonrecursive deletion: preserve other files, parent directories and all @@DISPLAY@@ data/config.
+    if ([IO.Directory]::Exists($bin) -and @(Get-ChildItem -LiteralPath $bin -Force).Count -eq 0) {
+        [IO.Directory]::Delete($bin, $false)
+    }
+    if ($installed.PathOwned) {
+        $null = Remove-@@PS_STEM@@UserPath $bin
+        Remove-@@PS_STEM@@ProcessPath $bin
+        Write-Host 'Removed the script-owned directory from the current user and process PATH, if present.'
+    } else {
+        Write-Host 'Preserved any pre-existing PATH entry for the installation directory.'
+    }
+}
+
+function Get-@@PS_STEM@@ExistingCommand {
+    $command = Get-Command @@SLUG@@ -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $command) { return $command.Source }
+    return $null
+}
+
+# The current PowerShell process can change its own PATH, but a launcher
+# started by CMD (or another parent process) cannot change the parent's PATH.
+function Write-@@PS_STEM@@SessionHint {
+    Write-Host 'For an already-open PowerShell without changing persistent PATH:'
+    Write-Host '  @@POWERSHELL_ACTIVATE@@'
+    Write-Host 'For an already-open Command Prompt parent:'
+    Write-Host '  @@CMD_ACTIVATE@@'
+}
+
+function Install-@@PS_STEM@@ {
+    param([switch]$AddToPath, [switch]$Yes)
+    $target = Get-@@PS_STEM@@Target
+    $bin = Get-@@PS_STEM@@BinDirectory
+    $destination = Join-Path $bin '@@SLUG@@.exe'
+    $marker = Join-Path $bin '.script-install-v1'
+    $installed = Get-@@PS_STEM@@Installed $bin
+    $existing = Get-@@PS_STEM@@ExistingCommand
+    if ($null -ne $existing -and [IO.Path]::GetFullPath($existing) -ine [IO.Path]::GetFullPath($destination)) {
+        throw "@@DISPLAY@@ already resolves on PATH at '$existing'. Update or remove that installation first. Nothing was installed."
+    }
+    $asset = Get-@@PS_STEM@@Asset $target
+    if ($null -ne $installed) {
+        if ([version]$asset.Tag.Substring(1) -le [version]$installed.Tag.Substring(1)) {
+            Write-Host "@@DISPLAY@@ $($installed.Tag) is already installed; no newer release found."
+            Write-@@PS_STEM@@SessionHint
+            return
+        }
+        if (-not $Yes -and -not (Confirm-@@PS_STEM@@Update $installed.Tag $asset.Tag)) {
+            Write-Host 'Update cancelled.'
+            return
+        }
+    }
+    $tar = Get-@@PS_STEM@@WindowsTar
+
+    $nonce = [Guid]::NewGuid().ToString('N')
+    $temp = Join-Path ([System.IO.Path]::GetTempPath()) "@@SLUG@@-$nonce"
+    $null = [System.IO.Directory]::CreateDirectory($temp)
+    try {
+        $archive = Join-Path $temp '@@SLUG@@.tar.gz'
+        Invoke-WebRequest -UseBasicParsing -Uri $asset.Url -OutFile $archive -TimeoutSec 120
+        if ((Get-Item -LiteralPath $archive).Length -ne $asset.Size -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $asset.Hash) {
+            throw '@@DISPLAY@@ archive size or SHA-256 verification failed. Nothing was installed.'
+        }
+        $output = Join-Path $temp '@@SLUG@@.exe'
+        Read-@@PS_STEM@@Executable $tar $archive $asset.Entry $output
+        Assert-@@PS_STEM@@WindowsExecutable $output
+
+        # Recheck ownership after downloading; don't replace a binary changed during the transfer.
+        $current = Get-@@PS_STEM@@Installed $bin
+        if (($null -eq $installed) -ne ($null -eq $current) -or ($null -ne $installed -and $installed.Record -cne $current.Record)) {
+            throw 'Installation changed while downloading; retry.'
+        }
+        $binaryHash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
+        $pathOwned = if ($null -ne $installed -and $installed.PathOwned) { 1 } else { 0 }
+        $null = [System.IO.Directory]::CreateDirectory($bin)
+        $staged = Join-Path $bin "@@SLUG@@-$nonce.tmp"
+        $stagedMarker = Join-Path $bin "@@SLUG@@-$nonce.marker.tmp"
+        $previous = Join-Path $bin "@@SLUG@@-$nonce.previous"
+        $retainPrevious = $false
+        try {
+            [System.IO.File]::Copy($output, $staged, $false)
+            [System.IO.File]::WriteAllText($stagedMarker, "$($asset.Tag) $binaryHash $pathOwned`n", (New-Object System.Text.UTF8Encoding($false)))
+            if ($null -ne $installed) {
+                [System.IO.File]::Replace($staged, $destination, $previous)
+            } else {
+                [System.IO.File]::Move($staged, $destination)
+            }
+            try {
+                if ($null -ne $installed) {
+                    [System.IO.File]::Replace($stagedMarker, $marker, [NullString]::Value)
+                } else {
+                    [System.IO.File]::Move($stagedMarker, $marker)
+                }
+            } catch {
+                if ($null -ne $installed) {
+                    # Keep a recovery copy if the rollback itself fails.
+                    $retainPrevious = $true
+                    [System.IO.File]::Replace($previous, $destination, [NullString]::Value)
+                    $retainPrevious = $false
+                } else {
+                    [System.IO.File]::Delete($destination)
+                }
+                throw 'Could not record ownership; executable installation rolled back.'
+            }
+        } finally {
+            foreach ($file in @($staged, $stagedMarker)) {
+                if ([System.IO.File]::Exists($file)) { [System.IO.File]::Delete($file) }
+            }
+            if (-not $retainPrevious -and [System.IO.File]::Exists($previous)) { [System.IO.File]::Delete($previous) }
+        }
+    } finally {
+        Remove-Item -LiteralPath $temp -Recurse -Force
+    }
+    Write-Host "Installed @@DISPLAY@@ $($asset.Tag): $destination"
+    if ($AddToPath) {
+        try {
+            $added = Add-@@PS_STEM@@UserPath $bin
+            if ($added) {
+                try { Set-@@PS_STEM@@PathOwnership $bin }
+                catch {
+                    # Roll back only the entry we just added if durable ownership could not be recorded.
+                    $null = Remove-@@PS_STEM@@UserPath $bin
+                    throw 'Could not record PATH ownership; the new user PATH entry was rolled back.'
+                }
+                Write-Host 'Automatically configured PATH in registry: HKEY_CURRENT_USER\Environment\Path'
+            }
+            Add-@@PS_STEM@@ProcessPath $bin
+            Write-Host '@@DISPLAY@@ is available on PATH in this PowerShell process and new terminals.'
+            Write-Host 'For an already-open Command Prompt parent:'
+            Write-Host '  @@CMD_ACTIVATE@@'
+        } catch {
+            Write-Warning "@@DISPLAY@@ was installed, but the user PATH could not be updated. Run '$destination' directly: $($_.Exception.Message)"
+        }
+    } else {
+        Write-Host "@@DISPLAY@@ was installed without PATH changes. Run '$destination' directly or add '$bin' to the user PATH."
+        Write-@@PS_STEM@@SessionHint
+    }
+}
+
+try {
+    if ($Uninstall) {
+        if ($AddToPath -or $Yes) { throw '-Uninstall cannot be combined with -AddToPath or -Yes.' }
+        Uninstall-@@PS_STEM@@
+    } else {
+        Install-@@PS_STEM@@ -AddToPath:$AddToPath -Yes:$Yes
+    }
+} catch {
+    # A terminating error preserves nonzero -File/CMD status without closing a caller's shell
+    # when this script is invoked by the one-line bootstrap as a scoped script block.
+    throw "@@DISPLAY@@ operation failed: $($_.Exception.Message)"
+}

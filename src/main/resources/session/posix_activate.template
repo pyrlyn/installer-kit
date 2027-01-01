@@ -1,0 +1,1 @@
+case ":${PATH:-}:" in *":$HOME/.local/share/@@SLUG@@/bin:"*) ;; *) export PATH="${PATH:+$PATH:}$HOME/.local/share/@@SLUG@@/bin";; esac

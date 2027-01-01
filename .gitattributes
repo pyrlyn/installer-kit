@@ -1,0 +1,5 @@
+# Byte-for-byte template and compatibility hashes must survive Windows checkouts.
+* text=auto eol=lf
+*.template -text
+fixtures/rtok/sha256sums -text
+*.bat.template whitespace=cr-at-eol

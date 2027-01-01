@@ -1,0 +1,1 @@
+contains -- "$HOME/.local/share/@@SLUG@@/bin" $PATH; or set -gx PATH $PATH "$HOME/.local/share/@@SLUG@@/bin"

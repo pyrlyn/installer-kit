@@ -1,0 +1,1 @@
+where @@SLUG@@ >nul 2>&1 || set "PATH=%PATH%;%LOCALAPPDATA%\Programs\@@WINDOWS_DIR@@\bin"

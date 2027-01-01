@@ -1,0 +1,1 @@
+if (-not (Get-Command @@SLUG@@ -CommandType Application -ErrorAction SilentlyContinue)) { $bin = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Programs\@@WINDOWS_DIR@@\bin"; $env:Path = if ($env:Path) { "$env:Path;$bin" } else { $bin } }
