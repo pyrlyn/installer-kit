@@ -14,7 +14,7 @@ GOOD = (
 )
 # Gradle must construct the real pinned plugin graph, but never execute a
 # publication/signing task or resolve a new dependency for these assertions.
-BASE = ("gradle", "--no-daemon", "--no-configuration-cache", "--offline", "--dry-run", "--console=plain")
+BASE = ("gradle", "--no-daemon", "--offline", "--dry-run", "--console=plain")
 ALLOW_ENV = (
     "PATH", "HOME", "JAVA_HOME", "GRADLE_USER_HOME", "TMPDIR", "TMP", "TEMP",
     "LANG", "LC_ALL", "SystemRoot", "SYSTEMROOT", "USERPROFILE",
@@ -27,12 +27,14 @@ COMPLETE = "the complete signed publication graph is required."
 APPROVAL = "explicit reviewed staging approval is required."
 SIGNING = "explicit publication signing is required."
 FLAGS = "automatic release flags must be false."
-COORDINATES = "use the committed non-SNAPSHOT publication coordinates."
+CACHE = "configuration cache is forbidden for publication."
+COORDINATES = "use the source-declared non-SNAPSHOT publication coordinates."
 
 
 def invoke(args: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+    cache_default = () if "--configuration-cache" in args else ("--no-configuration-cache",)
     return subprocess.run(
-        [*BASE, *args], cwd=ROOT, env=ENV, text=True, encoding="utf-8",
+        [*BASE, *cache_default, *args], cwd=ROOT, env=ENV, text=True, encoding="utf-8",
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False,
     )
 
@@ -42,6 +44,12 @@ def reject(label: str, args: tuple[str, ...], reason: str | tuple[str, ...]) -> 
     reasons = (reason,) if isinstance(reason, str) else reason
     if completed.returncode == 0 or not any(PREFIX + item in completed.stdout for item in reasons):
         raise RuntimeError(f"{label} did not reject in graph preflight:\n{completed.stdout}")
+    # Gradle 9.9.4 can say "entry stored" after a configuration failure.
+    # What matters is that retry cannot reuse a publication graph or reach any task.
+    if reason == CACHE and ("Reusing configuration cache." in completed.stdout or
+                            any(line.startswith(":") and line.rstrip().endswith(" SKIPPED")
+                                for line in completed.stdout.splitlines())):
+        raise RuntimeError(f"{label} unexpectedly reused or scheduled a task graph:\n{completed.stdout}")
     print(f"{label}: rejected before task actions")
 
 
@@ -63,6 +71,16 @@ def main() -> None:
     )
     for label, args, reason in cases:
         reject(label, args, reason)
+
+    # Repeat the same command in both cache modes. A cache hit must not bypass
+    # the preflight; warnings must not permit publication either.
+    for cache_mode in (("--configuration-cache",),
+                       ("--configuration-cache", "--configuration-cache-problems=warn")):
+        for attempt in (1, 2):
+            reject(f"publication cache {cache_mode} attempt {attempt}",
+                   ("publishToMavenCentral", *GOOD, *cache_mode), CACHE)
+            reject(f"abbreviated publication cache {cache_mode} attempt {attempt}",
+                   ("publishToMavenCentra", *GOOD, *cache_mode), CACHE)
 
     allowed = invoke(("publishToMavenCentral", *GOOD))
     expected = (

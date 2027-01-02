@@ -28,14 +28,21 @@ Central account before configuring a manual, signed release.
 
 No ordinary CI workflow publishes or deploys. The guarded Gradle task graph requires
 the exact standalone `publishToMavenCentral` task, explicit reviewed staging
-acknowledgment, signing, committed non-SNAPSHOT coordinates and a complete graph.
+acknowledgment, signing, source-declared non-SNAPSHOT coordinates and a complete graph.
 Automatic release helpers (including explicitly combined tasks), deployment drop,
 standalone preparation/repository publication, and excluded tasks are rejected before
 publication actions. Modern and legacy automatic release flags must be false;
-publication runs without configuration cache. The normal CI executes the pinned
+publication runs without configuration cache. Explicit requests are rejected at
+configuration time; the task graph also rejects indirect selections, and
+publication tasks are marked incompatible with cache and have an explicit cached-
+execution failure action. Gradle 9.9.4 may report a stored entry for a failed
+configuration; repeated verification must reject before task scheduling and
+never reuse a publication graph.
+The normal CI executes the pinned
 Gradle graph regression in offline dry-run mode only, with no task actions.
 A separate reviewed release operation must verify
-the resolved namespace, exact source tree, Maven artifact/POM, license, reproducible
+the resolved namespace, clean exact Git commit and tree (not proved by the
+Gradle working-tree coordinate check), Maven artifact/POM, license, reproducible
 archive, same-source platform and failure-path tests, and signing requirements. A
 staged Central publication must not be released until reviewed.
 

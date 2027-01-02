@@ -60,10 +60,41 @@ val stageTasks = setOf(
     "signMavenPublication",
 )
 
+// A task-graph listener is not invoked on a configuration-cache hit. Reject
+// explicit publication requests before constructing the graph, and ensure no
+// indirect publication task may execute with a cached configuration either.
+fun requiresUncachedPublication(taskName: String): Boolean =
+    taskName.startsWith("publish", ignoreCase = true) ||
+        taskName.startsWith("sign", ignoreCase = true) ||
+        taskName == "prepareMavenCentralPublishing" ||
+        taskName == "enableAutomaticMavenCentralPublishing" ||
+        taskName == "dropMavenCentralDeployment"
+
+val publicationCacheRequested = gradle.startParameter.isConfigurationCacheRequested
+val publicationCacheFailure = "Central publication preflight: configuration cache is forbidden for publication."
+check(!publicationCacheRequested ||
+    gradle.startParameter.taskNames.none { requiresUncachedPublication(it.substringAfterLast(':')) }) {
+    publicationCacheFailure
+}
+
+tasks.matching { requiresUncachedPublication(it.name) }.configureEach {
+    notCompatibleWithConfigurationCache("Publication requires a fresh, reviewed task graph.")
+    if (publicationCacheRequested) {
+        // Gradle's best-effort warning mode can retain incompatible task state.
+        // Keep an unconditional rejection in the task action as a second barrier.
+        doFirst {
+            error("Central publication preflight: configuration cache is forbidden for publication.")
+        }
+    }
+}
+
 gradle.taskGraph.whenReady {
     val selected = allTasks.map { it.name }.toSet()
     check(selected.none { it in forbiddenCentralTasks }) {
         "Central publication preflight: automatic release and deployment drop tasks are forbidden."
+    }
+    check(!publicationCacheRequested || selected.none { requiresUncachedPublication(it) }) {
+        publicationCacheFailure
     }
     val central = selected.any {
         it == "publishToMavenCentral" || it == "prepareMavenCentralPublishing" ||
@@ -76,9 +107,6 @@ gradle.taskGraph.whenReady {
         }
     }
     if (central || selected.any { it.startsWith("publish", ignoreCase = true) }) {
-        check(!gradle.startParameter.isConfigurationCacheRequested) {
-            "Central publication preflight: configuration cache is forbidden for publication."
-        }
         check(publicationApproved.orNull == "true") {
             "Central publication preflight: explicit reviewed staging approval is required."
         }
@@ -97,7 +125,7 @@ gradle.taskGraph.whenReady {
             releaseVersion == declared.getProperty("VERSION_NAME") &&
             providers.gradleProperty("GROUP").orNull == declared.getProperty("GROUP") &&
             providers.gradleProperty("POM_ARTIFACT_ID").orNull == declared.getProperty("POM_ARTIFACT_ID")) {
-            "Central publication preflight: use the committed non-SNAPSHOT publication coordinates."
+            "Central publication preflight: use the source-declared non-SNAPSHOT publication coordinates."
         }
     }
     if (central) {
