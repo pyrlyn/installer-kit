@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     kotlin("jvm") version "2.4.21"
     id("com.vanniktech.maven.publish") version "0.37.0"
@@ -35,21 +37,80 @@ tasks.named("check") {
     dependsOn(proveRenderer)
 }
 
-// Verified namespace and exact green review are prerequisites for a separately
-// authorized manual staging operation. CI never supplies this acknowledgement.
-// Automatic Central release is not part of this build's publication contract.
+// Vanniktech 0.37.0 can enable automatic release via a separately selected
+// helper task, not just publishAndReleaseToMavenCentral or a Gradle property.
+// Reject unsafe/incomplete task graphs before *any* publish or prepare action.
 val publicationApproved = providers.gradleProperty("installerKitPublicationApproved")
 val signingEnabled = providers.gradleProperty("signAllPublications")
 val automaticRelease = providers.gradleProperty("mavenCentralAutomaticPublishing")
-tasks.matching { it.name.startsWith("publish", ignoreCase = true) }.configureEach {
-    doFirst {
+val legacyAutomaticRelease = providers.gradleProperty("SONATYPE_AUTOMATIC_RELEASE")
+val sourcePublication = providers.fileContents(layout.projectDirectory.file("gradle.properties")).asText.map { content ->
+    Properties().apply { load(content.reader()) }
+}
+val forbiddenCentralTasks = setOf(
+    "publishAndReleaseToMavenCentral",
+    "enableAutomaticMavenCentralPublishing",
+    "dropMavenCentralDeployment",
+)
+val stageTasks = setOf(
+    "publishToMavenCentral",
+    "prepareMavenCentralPublishing",
+    "publishAllPublicationsToMavenCentralRepository",
+    "publishMavenPublicationToMavenCentralRepository",
+    "signMavenPublication",
+)
+
+gradle.taskGraph.whenReady {
+    val selected = allTasks.map { it.name }.toSet()
+    check(selected.none { it in forbiddenCentralTasks }) {
+        "Central publication preflight: automatic release and deployment drop tasks are forbidden."
+    }
+    val central = selected.any {
+        it == "publishToMavenCentral" || it == "prepareMavenCentralPublishing" ||
+            it.endsWith("ToMavenCentralRepository")
+    }
+    if (central) {
+        val requested = gradle.startParameter.taskNames
+        check(requested == listOf("publishToMavenCentral") || requested == listOf(":publishToMavenCentral")) {
+            "Central publication preflight: select only the exact publishToMavenCentral task."
+        }
+    }
+    if (central || selected.any { it.startsWith("publish", ignoreCase = true) }) {
+        check(!gradle.startParameter.isConfigurationCacheRequested) {
+            "Central publication preflight: configuration cache is forbidden for publication."
+        }
         check(publicationApproved.orNull == "true") {
-            "Verify namespace and exact green review before manually staging the publication."
+            "Central publication preflight: explicit reviewed staging approval is required."
         }
-        check(signingEnabled.orNull == "true") { "Central publication must use signing." }
-        check(automaticRelease.orNull != "true" && !name.contains("release", ignoreCase = true)) {
-            "Automatic Maven Central release is forbidden; review the staged artifact separately."
+        check(signingEnabled.orNull == "true") {
+            "Central publication preflight: explicit publication signing is required."
         }
+        check(automaticRelease.orNull == "false" &&
+            (legacyAutomaticRelease.orNull == null || legacyAutomaticRelease.orNull == "false")) {
+            "Central publication preflight: automatic release flags must be false."
+        }
+        val declared = sourcePublication.get()
+        val releaseVersion = providers.gradleProperty("VERSION_NAME").orNull
+        check(releaseVersion != null &&
+            releaseVersion.matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?""")) &&
+            !releaseVersion.endsWith("SNAPSHOT", ignoreCase = true) &&
+            releaseVersion == declared.getProperty("VERSION_NAME") &&
+            providers.gradleProperty("GROUP").orNull == declared.getProperty("GROUP") &&
+            providers.gradleProperty("POM_ARTIFACT_ID").orNull == declared.getProperty("POM_ARTIFACT_ID")) {
+            "Central publication preflight: use the committed non-SNAPSHOT publication coordinates."
+        }
+    }
+    if (central) {
+        check(selected.containsAll(stageTasks) && gradle.startParameter.excludedTaskNames.isEmpty()) {
+            "Central publication preflight: the complete signed publication graph is required."
+        }
+    }
+}
+
+// Defense in depth: the helper tasks have their own explicit prohibition.
+tasks.matching { it.name in forbiddenCentralTasks }.configureEach {
+    doFirst {
+        error("Central publication preflight: automatic release and deployment drop tasks are forbidden.")
     }
 }
 

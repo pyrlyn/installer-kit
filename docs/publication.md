@@ -15,7 +15,7 @@ same-session feature). The eight generated reference script digests are recorded
 original script bytes for the RTOK profile. The fixture scripts and installation guide
 excerpt are compatibility tests, not separate product implementations.
 
-The public repository and Maven artifact are not yet published. The RTOK source had no
+The source repository is public; the Maven artifact is not yet published. The RTOK source had no
 root license file; its owner authorized reuse of the installer implementation and explicitly
 chose Apache License 2.0 for this new Installer Kit. The standard license text is in
 [LICENSE](../LICENSE). This new project's license does not assert a blanket relicensing of
@@ -26,8 +26,14 @@ Tessera group and Vanniktech convention. Public artifact metadata did not exist 
 checked; namespace control cannot be inferred from absence. Verify it in the authorized
 Central account before configuring a manual, signed release.
 
-No CI workflow publishes or deploys. The Gradle publication guard requires an explicit
-manual staging acknowledgment and signing, and rejects automatic Central release.
+No ordinary CI workflow publishes or deploys. The guarded Gradle task graph requires
+the exact standalone `publishToMavenCentral` task, explicit reviewed staging
+acknowledgment, signing, committed non-SNAPSHOT coordinates and a complete graph.
+Automatic release helpers (including explicitly combined tasks), deployment drop,
+standalone preparation/repository publication, and excluded tasks are rejected before
+publication actions. Modern and legacy automatic release flags must be false;
+publication runs without configuration cache. The normal CI executes the pinned
+Gradle graph regression in offline dry-run mode only, with no task actions.
 A separate reviewed release operation must verify
 the resolved namespace, exact source tree, Maven artifact/POM, license, reproducible
 archive, same-source platform and failure-path tests, and signing requirements. A

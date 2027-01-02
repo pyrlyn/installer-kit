@@ -46,6 +46,7 @@ workflows: ci: {
 				_mise,
 				{name: "Install test shells", run: "sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fish zsh"},
 				_render,
+				{name: "Publication graph proof (offline dry-run only)", run: "mise exec -- python scripts/test-publication-guard.py"},
 				{name: "Actual POSIX installers and offline PowerShell fixtures", run: "mise exec -- python scripts/test-fixtures.py build/generated-fixtures --posix --windows --require-fish"},
 			]
 		}
