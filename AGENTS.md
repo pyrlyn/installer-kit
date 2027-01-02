@@ -19,7 +19,10 @@ repository-specific ownership rules below when they are stricter.
   checks must remain offline dry-runs, never real staging or signing.
 - Work in an isolated checkout, never force-push or merge main directly.
   No Maven Central or other publication until license and namespace are approved
-  and exact end-to-end checks have passed. CI must not deploy, publish or use secrets.
+  and exact end-to-end checks have passed. Ordinary CI must not deploy, publish
+  or use Central/signing secrets. The separate manual stage-only workflow requires
+  an exact reviewed current-main SHA, successful native CI, explicit authorization
+  and reviewed artifact manifest; never trigger it from a PR or release tag.
 - Documentation and code are English. Obsidian notes use frontmatter and relative links,
   lowercase Markdown filenames except technical AGENTS.md. Before changing public
   behavior update the corresponding note and test. See [docs/home.md](docs/home.md).

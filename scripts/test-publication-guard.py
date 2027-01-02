@@ -11,6 +11,7 @@ GOOD = (
     "-PinstallerKitPublicationApproved=true",
     "-PsignAllPublications=true",
     "-PmavenCentralAutomaticPublishing=false",
+    "-PinstallerKitExpectedManifestSha256=" + "0" * 64,
 )
 # Gradle must construct the real pinned plugin graph, but never execute a
 # publication/signing task or resolve a new dependency for these assertions.
@@ -28,6 +29,7 @@ APPROVAL = "explicit reviewed staging approval is required."
 SIGNING = "explicit publication signing is required."
 FLAGS = "automatic release flags must be false."
 CACHE = "configuration cache is forbidden for publication."
+MANIFEST = "reviewed artifact manifest SHA-256 is required."
 COORDINATES = "use the source-declared non-SNAPSHOT publication coordinates."
 
 
@@ -67,7 +69,10 @@ def main() -> None:
         ("legacy automatic flag", ("publishToMavenCentral", *GOOD, "-PSONATYPE_AUTOMATIC_RELEASE=true"), (FORBIDDEN, FLAGS)),
         ("snapshot or changed version", ("publishToMavenCentral", *GOOD, "-PVERSION_NAME=0.1.0-SNAPSHOT"), COORDINATES),
         ("changed coordinates", ("publishToMavenCentral", *GOOD, "-PGROUP=example.unapproved"), COORDINATES),
+        ("missing manifest", ("publishToMavenCentral", *GOOD[:-1]), MANIFEST),
+        ("malformed manifest", ("publishToMavenCentral", *GOOD[:-1], "-PinstallerKitExpectedManifestSha256=bad"), MANIFEST),
         ("excluded signing", ("publishToMavenCentral", *GOOD, "-x", "signMavenPublication"), COMPLETE),
+        ("excluded verifier", ("publishToMavenCentral", *GOOD, "-x", "verifyPublicationArtifacts"), COMPLETE),
     )
     for label, args, reason in cases:
         reject(label, args, reason)
@@ -84,12 +89,14 @@ def main() -> None:
 
     allowed = invoke(("publishToMavenCentral", *GOOD))
     expected = (
-        "prepareMavenCentralPublishing", "signMavenPublication",
+        "prepareMavenCentralPublishing", "signMavenPublication", "verifyPublicationArtifacts",
         "publishMavenPublicationToMavenCentralRepository",
         "publishAllPublicationsToMavenCentralRepository", "publishToMavenCentral",
     )
     if allowed.returncode != 0 or any(f":{task} SKIPPED" not in allowed.stdout for task in expected):
         raise RuntimeError(f"Expected complete manual dry-run graph:\n{allowed.stdout}")
+    if allowed.stdout.index(":verifyPublicationArtifacts SKIPPED") > allowed.stdout.index(":prepareMavenCentralPublishing SKIPPED"):
+        raise RuntimeError("Artifact verification must precede Central preparation.")
     print("Exact approved signed stage graph accepted only as dry-run; no task actions executed.")
 
     metadata = invoke(("generatePomFileForMavenPublication", "generateMetadataFileForMavenPublication"))
