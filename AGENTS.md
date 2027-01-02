@@ -15,7 +15,8 @@ repository-specific ownership rules below when they are stricter.
   caller commands without evaluation of installer output or sourcing unrelated settings.
 - Use pinned tools via mise. Run the renderer proof, hermetic shell fixtures, and CUE
   workflow parity before ordinary review; never count a skipped test as passed.
-  No source change should be made solely to turn a test green.
+  No source change should be made solely to turn a test green. Publication graph
+  checks must remain offline dry-runs, never real staging or signing.
 - Work in an isolated checkout, never force-push or merge main directly.
   No Maven Central or other publication until license and namespace are approved
   and exact end-to-end checks have passed. CI must not deploy, publish or use secrets.
