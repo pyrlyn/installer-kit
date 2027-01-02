@@ -46,6 +46,8 @@ workflows: ci: {
 				_mise,
 				{name: "Install test shells", run: "sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fish zsh"},
 				_render,
+				{name: "Actual unsigned artifact manifest positive and negative proof", run: "mise exec -- python -B scripts/test-publication-artifacts.py"},
+				{name: "Manual stage preflight contract tests (offline only)", run: "mise exec -- python -B scripts/test-stage-preflight.py"},
 				{name: "Publication graph proof (offline dry-run only)", run: "mise exec -- python scripts/test-publication-guard.py"},
 				{name: "Actual POSIX installers and offline PowerShell fixtures", run: "mise exec -- python scripts/test-fixtures.py build/generated-fixtures --posix --windows --require-fish"},
 			]

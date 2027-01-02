@@ -1,4 +1,8 @@
 import java.util.Properties
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.jvm.tasks.Jar
 
 plugins {
     kotlin("jvm") version "2.4.21"
@@ -58,6 +62,7 @@ val stageTasks = setOf(
     "publishAllPublicationsToMavenCentralRepository",
     "publishMavenPublicationToMavenCentralRepository",
     "signMavenPublication",
+    "verifyPublicationArtifacts",
 )
 
 // A task-graph listener is not invoked on a configuration-cache hit. Reject
@@ -129,6 +134,10 @@ gradle.taskGraph.whenReady {
         }
     }
     if (central) {
+        check(providers.gradleProperty("installerKitExpectedManifestSha256").orNull
+            ?.matches(Regex("[0-9a-f]{64}")) == true) {
+            "Central publication preflight: reviewed artifact manifest SHA-256 is required."
+        }
         check(selected.containsAll(stageTasks) && gradle.startParameter.excludedTaskNames.isEmpty()) {
             "Central publication preflight: the complete signed publication graph is required."
         }
@@ -145,4 +154,87 @@ tasks.matching { it.name in forbiddenCentralTasks }.configureEach {
 tasks.withType<AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
+}
+
+// The archives actually selected by the Maven publication carry the same exact
+// license and provenance bytes. No generated docs or duplicate source files.
+tasks.withType<Jar>().configureEach {
+    from(rootProject.file("LICENSE")) { into("META-INF") }
+    from(rootProject.file("NOTICE")) { into("META-INF") }
+}
+
+val verifyPublicationArtifacts by tasks.registering {
+    group = "verification"
+    description = "Build and verify Maven archives and emit an unsigned artifact hash manifest"
+    val publication = publishing.publications.named<MavenPublication>("maven")
+    dependsOn(publication.map { it.artifacts.map { artifact -> artifact.buildDependencies } })
+    dependsOn("generatePomFileForMavenPublication", "generateMetadataFileForMavenPublication")
+    doLast {
+        val artifacts = publication.get().artifacts.toList()
+        check(artifacts.size == 3 && artifacts.all { it.extension == "jar" } &&
+            artifacts.map { it.classifier.orEmpty() }.toSet() == setOf("", "sources", "javadoc")) {
+            "Expected exactly binary, sources and javadoc Maven JARs."
+        }
+        val expected = mapOf(
+            "META-INF/LICENSE" to rootProject.file("LICENSE").readBytes(),
+            "META-INF/NOTICE" to rootProject.file("NOTICE").readBytes(),
+        )
+        val manifest = sortedMapOf<String, String>()
+        fun sha256(file: File): String = file.inputStream().use { input ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }
+        fun record(name: String, file: File) {
+            check(file.isFile && file.length() > 0) { "Missing or empty publication artifact: $name" }
+            check(manifest.put(name, sha256(file)) == null) { "Duplicate artifact name: $name" }
+        }
+        val prefix = "${publication.get().artifactId}-${publication.get().version}"
+        for (artifact in artifacts) {
+            ZipFile(artifact.file).use { zip ->
+                val entries = zip.entries().toList()
+                when (artifact.classifier.orEmpty()) {
+                    "" -> check(entries.any { !it.isDirectory && it.name.endsWith(".class") }) {
+                        "Binary JAR contains no compiled classes."
+                    }
+                    "sources" -> check(entries.any { !it.isDirectory &&
+                        (it.name.endsWith(".kt") || it.name.endsWith(".java")) }) {
+                        "Sources JAR contains no source files."
+                    }
+                }
+                expected.forEach { (name, bytes) ->
+                    val entry = entries.singleOrNull { it.name == name && !it.isDirectory }
+                        ?: error("Missing or duplicate $name in ${artifact.file.name}")
+                    check(zip.getInputStream(entry).use { it.readBytes() }.contentEquals(bytes)) {
+                        "Incorrect $name in ${artifact.file.name}"
+                    }
+                }
+            }
+            val classifier = artifact.classifier?.takeIf { it.isNotEmpty() }?.let { "-$it" }.orEmpty()
+            record("$prefix$classifier.jar", artifact.file)
+        }
+        val metadata = layout.buildDirectory.dir("publications/maven").get().asFile
+        record("$prefix.pom", metadata.resolve("pom-default.xml"))
+        record("$prefix.module", metadata.resolve("module.json"))
+        val output = layout.buildDirectory.file("publication-proof/sha256sums").get().asFile
+        output.parentFile.mkdirs()
+        output.writeText(manifest.entries.joinToString("\n", postfix = "\n") { (name, hash) -> "$hash  $name" })
+        providers.gradleProperty("installerKitExpectedManifestSha256").orNull?.let { expectedHash ->
+            check(sha256(output) == expectedHash) {
+                "Central publication preflight: artifact manifest changed since reviewed unsigned build."
+            }
+        }
+    }
+}
+
+tasks.named("check") { dependsOn(verifyPublicationArtifacts) }
+// Verify the exact unsigned publication bytes before the Central prepare task
+// can register or upload a deployment. The signed stage alias remains alone.
+tasks.matching { it.name == "prepareMavenCentralPublishing" }.configureEach {
+    dependsOn(verifyPublicationArtifacts)
 }
