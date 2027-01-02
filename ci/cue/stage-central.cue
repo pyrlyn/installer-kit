@@ -68,6 +68,9 @@ workflows: "stage-central": {
 						test -z "$(git status --porcelain)"
 						"""
 				},
+				// Repeat the same read-only native CI gate immediately before the
+				// sole step receiving staging/signing credentials.
+				_stageCheck,
 				{
 					name: "Sign and upload USER_MANAGED deployment only"
 					env: {

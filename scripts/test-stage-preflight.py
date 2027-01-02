@@ -61,6 +61,45 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 preflight.verify_jobs({"total_count": len(changed), "jobs": changed}, 42, SHA)
 
+    def fake_reader(self, final_run=RUN, final_sha=SHA):
+        runs_path = f"/actions/workflows/ci.yml/runs?head_sha={SHA}&event=push&per_page=100"
+        jobs_path = "/actions/runs/42/attempts/2/jobs?per_page=100"
+        ref_path = "/git/ref/heads/main"
+        responses = [
+            (ref_path, {"ref": "refs/heads/main", "object": {"sha": SHA}}),
+            (runs_path, {"total_count": 1, "workflow_runs": [RUN]}),
+            (jobs_path, {"total_count": len(JOBS), "jobs": JOBS}),
+            (runs_path, {"total_count": 1, "workflow_runs": [final_run]}),
+            (ref_path, {"ref": "refs/heads/main", "object": {"sha": final_sha}}),
+        ]
+
+        def read(path):
+            expected, value = responses.pop(0)
+            self.assertEqual(path, expected)
+            return value
+
+        return read, responses
+
+    def test_stable_current_run_attempt_and_main(self):
+        reader, remaining = self.fake_reader()
+        self.assertEqual(preflight.verify_current(SHA, reader), (42, 2))
+        self.assertFalse(remaining)
+
+    def test_ci_changes_during_job_check(self):
+        for change in ({"id": 43}, {"run_attempt": 3},
+                       {"status": "queued", "conclusion": None},
+                       {"status": "in_progress", "conclusion": None},
+                       {"conclusion": "failure"}, {"conclusion": "cancelled"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                reader, _ = self.fake_reader(final_run={**RUN, **change})
+                preflight.verify_current(SHA, reader)
+
+    def test_main_advances_during_job_check(self):
+        reader, remaining = self.fake_reader(final_sha="b" * 40)
+        with self.assertRaises(ValueError):
+            preflight.verify_current(SHA, reader)
+        self.assertFalse(remaining)
+
 
 if __name__ == "__main__":
     unittest.main()

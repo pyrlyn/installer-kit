@@ -70,9 +70,16 @@ release helper, deployment drop, tag or GitHub release is allowed.
 The operator supplies the exact reviewed current main SHA and the literal
 approval `stage-only io.github.pyrlyn:installer-kit:0.1.0`. Both jobs verify
 that SHA and branch, source coordinates, and the latest successful exact-head
-native push CI (all four required jobs, including generated CUE parity). The
-stage job first builds unsigned artifacts without Central/signing secrets and
-computes their manifest. Only then does the sole credentialed step run the
+native push CI (all four required jobs, including generated CUE parity). Each
+check reads the selected run and attempt, its required jobs, and then re-reads
+the latest run/attempt and main SHA; a changed identity is refused. After building
+unsigned artifacts the complete read-only gate runs again immediately before the
+credentialed step. These are repeated snapshots, not an atomic lock against
+future source or CI changes. The stage job first builds unsigned artifacts without
+Central/signing secrets and
+computes their manifest in that same workflow job. The manifest digest binds those
+locally verified unsigned bytes to the stage preparation; it is not an externally
+human-reviewed or independently signed artifact hash. Only then does the sole credentialed step run the
 exact signed `publishToMavenCentral` alias with both automatic release flags
 false and the expected manifest digest. This uploads one USER_MANAGED
 deployment to Central but does not publish it. Re-running a failed/staged

@@ -85,17 +85,30 @@ def read_json(path, token):
         return json.loads(data)
 
 
+def verify_current(sha, reader):
+    def verify_ref():
+        ref = reader("/git/ref/heads/main")
+        require(ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("sha") == sha,
+                "reviewed source is no longer current main")
+
+    runs_path = f"/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100"
+    verify_ref()
+    run, attempt = latest_run(reader(runs_path), sha)
+    verify_jobs(reader(f"/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"), run, sha)
+    # The jobs endpoint is a snapshot of one attempt. A newer run or rerun
+    # could start while the job list is being checked, or main could advance.
+    # Re-read both identities; a different successful run also requires review.
+    require(latest_run(reader(runs_path), sha) == (run, attempt), "native CI run or attempt changed during verification")
+    verify_ref()
+    return run, attempt
+
+
 def main():
     try:
         sha = identity(os.environ)
         token = os.environ.pop("STAGE_GITHUB_TOKEN", "")
         require(bool(token), "read-only Actions API token unavailable")
-        ref = read_json("/git/ref/heads/main", token)
-        require(ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("sha") == sha,
-                "reviewed source is no longer current main")
-        run, attempt = latest_run(read_json(
-            f"/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100", token), sha)
-        verify_jobs(read_json(f"/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100", token), run, sha)
+        run, attempt = verify_current(sha, lambda path: read_json(path, token))
         print(f"Reviewed current main {sha}: native CI run {run}, attempt {attempt}, required jobs passed.")
     except (ValueError, TypeError, KeyError, AttributeError, OSError, urllib.error.URLError):
         print("Stage preflight refused: exact current source and required successful native CI could not be verified.",
