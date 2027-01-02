@@ -39,16 +39,19 @@ workflows: "stage-central": {
 		source_sha: {description: "Exact reviewed current main commit (40 lowercase hexadecimal characters)", type: "string", required: true}
 		approval: {description: "Confirm stage-only io.github.pyrlyn:installer-kit:0.1.0 (no public release)", type: "string", required: true}
 	}
-	permissions: {contents: "read", actions: "read"}
+	// Deny workflow-default access; grant only the named job read scopes.
+	permissions: {}
 	concurrency: {group: "stage-installer-kit-0.1.0", "cancel-in-progress": false}
 	jobs: {
 		preflight: {
+			permissions: {contents: "read", actions: "read"}
 			if: _stageIf
 			"runs-on": "ubuntu-24.04"
 			"timeout-minutes": 5
 			steps: [_checkout, _stageIdentity, _stageCheck]
 		}
 		stage: {
+			permissions: {contents: "read", actions: "read"}
 			if: _stageIf
 			needs: ["preflight"]
 			"runs-on": "ubuntu-24.04"
